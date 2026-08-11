@@ -14,6 +14,7 @@ FUSE-era A56 sweep, 78 edits, 23 apps.) Lever 1 has shipped; the rest are ranked
 | 3b  | Per-changed-file javac                            | Apps with Java      | ~1.5-3.2 s more `[inferred]`                  | M      | M    | open         |
 | 2   | Incremental dexing                                | All apps            | 2.1-4.6 s                                     | L      | M    | open         |
 | 4   | Narrow "Java ABI moved -> recompile all Kotlin"   | Mixed Java + Kotlin | 14.9 s, ABI-change edits only                 | L      | M    | open         |
+| 6   | Use more than one core in the compile stages      | Resource edits + the slow tail | ~1 s on resource edits; little on the median | M      | M    | idea         |
 
 Sequencing:
 
@@ -25,7 +26,45 @@ Sequencing:
   it from 4.7-5.5 s to 0.17-0.33 s `[measured on a56]`, and it shares lever 2's cache key, so fold
   it into lever 2.
 
+- Lever 6 is an idea, not a scheduled lever: it is ranked last because the stage that dominates a
+  median edit is the one least able to use a second core. Worth trying only after 2 and 3 land,
+  or sooner if resource-edit latency becomes a complaint.
+
 Levers 3a/3b are designed in [`incremental-javac-design.md`](incremental-javac-design.md).
+
+## Lever 6 - parallelism, and why it is ranked last
+
+Nothing in the Quick Build compile path asks for a core count today. The daemon is spawned as a
+bare `java -jar daemon.jar` with no JVM args, and it never goes through `GradleBuildTuner`, so
+none of CoGo's Gradle tuning - including its two-worker cap - reaches Quick Build at all. d8 is
+invoked as the single-argument `D8.run(command)`, passing no `ExecutorService` and no
+`setThreadCount`, so we inherit whatever R8 picks by default; that default has not been checked.
+
+Warm-edit medians across the full corpus, so these are the shape of a typical edit rather than
+the worst case in the table above `[measured from run data, C-d-0809-0940]`:
+
+| stage        | A56 (n=184) | A06 (n=134) | share of the edit |
+| ------------ | ----------- | ----------- | ----------------- |
+| save to live | 1241 ms     | 2819 ms     | -                 |
+| kotlinc      | 749 ms      | 1500 ms     | 53-60%            |
+| d8           | 132 ms      | 342 ms      | 11-12%            |
+| strip        | 30 ms       | 54 ms       | ~2%               |
+| stage + apply| 23 ms       | 69 ms       | ~2%               |
+
+Kotlin compile is the majority of a warm edit, and it is the stage with the least to gain: a
+typical edit changes one or two files, and single-file frontend analysis is largely serial. So
+the median edit is not where this pays.
+
+Where it plausibly does pay, in descending order:
+
+- **aapt2 link on resource edits: 1027 ms on the A56, 2074 ms on the A06** - larger than the
+  entire median edit. It fires on only 5 of 184 edits, so it never shows in the headline, but it
+  is the dominant cost the moment a user edits a layout, and aapt2 takes a thread-pool size we do
+  not set on this path.
+- **The tail, not the median.** Max `kotlinc` is 16.4 s (A56) and 47.1 s (A06). Those are the
+  multi-file compiles that contain real parallel work.
+- **d8.** A cheap knob, but 11% of 1.2 s caps the win near 65 ms even if halved. Check R8's
+  default before spending effort here.
 
 ## Where a warm edit goes
 
