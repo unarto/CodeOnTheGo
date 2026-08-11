@@ -20,7 +20,7 @@ import java.util.List;
  *
  * The swap mechanism follows {@link ResourceSwapStrategy}. On API 30+ one long-lived {@link ResourcesLoader} has its providers swapped per payload, the table loaded with {@link ResourcesProvider#loadFromApk} because {@code loadFromTable} does not serve file-based resources; one loader suffices because an attached loader propagates provider changes, so an activity attaches once and follows every later generation. On API 28/29 the {@link LegacyResourceSwap} shim writes the apk to disk and addAssetPath's it. Below 28 resource payloads are ignored, which is unreachable in practice since the CoGo host needs API 28+ on the same device.
  *
- * Assets ride the same loader on API 30+: the changed-assets zip is merged into one cumulative cache dir ({@link AssetExtractor#extractCumulative}) and served through a {@link DirectoryAssetsProvider}, so plain {@code AssetManager.open()} sees new and modified assets after the recreate. The overlay can add and replace but not hide: a deleted asset stays readable until the next proxy app build. On API 28/29 the zip is still extracted but nothing serves it - asset edits there reach the app on the next proxy app build.
+ * Assets ride the same loader on API 30+: the changed-assets zip is merged into one cumulative cache dir ({@link AssetExtractor#extractCumulative}) and served through a {@link DirectoryAssetsProvider}, so plain {@code AssetManager.open()} sees new and modified assets after the recreate. The overlay can add and replace but not hide: a deleted asset stays readable until the next proxy app build. On API 28/29 nothing can serve the zip, so CoGo's classifier routes asset-bearing edits to a full Gradle build instead of deploying one.
  */
 final class ResourceStore {
 

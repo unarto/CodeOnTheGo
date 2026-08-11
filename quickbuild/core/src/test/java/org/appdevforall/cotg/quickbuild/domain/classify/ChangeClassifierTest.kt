@@ -297,6 +297,52 @@ class ChangeClassifierTest {
 			.isEqualTo(BuildRoute.CodeOnly)
 	}
 
+	// --- assets below API 30: nothing on the device serves a deployed asset payload ---
+
+	private val noAssetServing = ChangeClassifier(assetsLiveReloadable = false)
+
+	private fun classifyUnservedAssets(vararg paths: String): BuildRoute =
+		noAssetServing.classify(ChangedFiles.Known(paths.map(::File).toSet()))
+
+	@Test
+	fun `an asset edit rebaselines when the device cannot serve deployed assets`() {
+		assertThat(classifyUnservedAssets("app/src/main/assets/data/levels.json"))
+			.isEqualTo(BuildRoute.FullGradleBuild(InvalidationReason.UNSUPPORTED_FILE_CHANGED))
+	}
+
+	@Test
+	fun `code beside an asset rebaselines too - the asset rides the code payload`() {
+		assertThat(
+			classifyUnservedAssets(
+				"app/src/main/java/com/example/Main.kt",
+				"app/src/main/assets/data/levels.json",
+			),
+		).isEqualTo(BuildRoute.FullGradleBuild(InvalidationReason.UNSUPPORTED_FILE_CHANGED))
+	}
+
+	@Test
+	fun `a removed asset rebaselines when the device cannot serve deployed assets`() {
+		assertThat(
+			noAssetServing.classify(
+				ChangedFiles.Known(emptySet(), setOf(File("app/src/main/assets/data/levels.json"))),
+			),
+		).isEqualTo(BuildRoute.FullGradleBuild(InvalidationReason.UNSUPPORTED_FILE_CHANGED))
+	}
+
+	@Test
+	fun `the gate is assets-only - resources keep their own legacy path`() {
+		// API 28/29 resources DO have a swap mechanism (LegacyResourceSwap), so gating them
+		// here would send every strings-xml edit to Gradle for nothing.
+		assertThat(classifyUnservedAssets("app/src/main/res/values/strings.xml"))
+			.isEqualTo(BuildRoute.ResourcesOnly)
+	}
+
+	@Test
+	fun `code with no asset stays on the live reload path when assets cannot be served`() {
+		assertThat(classifyUnservedAssets("app/src/main/java/com/example/Main.kt"))
+			.isEqualTo(BuildRoute.CodeOnly)
+	}
+
 	private fun classifierWith(
 		active: Boolean,
 		escalates: Boolean,

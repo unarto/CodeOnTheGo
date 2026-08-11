@@ -115,6 +115,7 @@ class ProxyAppBuildRunnerTest {
 					watcherFactory = { _, _, _, _ -> error("not used by these seams") },
 					scope = CoroutineScope(StandardTestDispatcher()),
 					onOrchestratorEvent = {},
+					assetsLiveReloadable = true,
 				),
 			generationStoreFactory = { MemoryGenerationStore() },
 			metrics = metrics,

@@ -58,6 +58,8 @@ internal class LiveSessionFactory(
 	private val scope: CoroutineScope,
 	/** Delivered synchronously on the session dispatcher, so it must not block. */
 	private val onOrchestratorEvent: (OrchestratorEvent) -> Unit,
+	/** This device's asset-serving capability; see [ChangeClassifier]'s parameter of the same name. */
+	private val assetsLiveReloadable: Boolean,
 ) {
 	/**
 	 * Wires a session around the provisioned proxy app, ready to accept edits.
@@ -78,7 +80,12 @@ internal class LiveSessionFactory(
 		val orchestrator =
 			LiveReloadOrchestrator(
 				executor = executor,
-				classifier = ChangeClassifier(annotationImpact, layout.liveReloadScope()),
+				classifier =
+					ChangeClassifier(
+						annotationImpact,
+						layout.liveReloadScope(),
+						assetsLiveReloadable,
+					),
 				scope = scope,
 				now = nowMillis,
 				onEvent = onOrchestratorEvent,

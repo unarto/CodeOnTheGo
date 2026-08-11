@@ -1,5 +1,6 @@
 package com.itsaky.androidide.di
 
+import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -188,6 +189,10 @@ val quickBuildModule =
 				warmCompileEnabled = {
 					!(FeatureFlags.isQuickBuildBenchEnabled && FeatureFlags.isQuickBuildWarmCompileDisabled)
 				},
+				// The proxy app runtime serves deployed assets through a ResourcesLoader
+				// AssetsProvider, which is API 30+. Below that an asset edit would be
+				// extracted and never read, so those edits rebaseline instead.
+				assetsLiveReloadable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
 			).also { manager ->
 				// Narrate for as long as the session exists, not for as long as an
 				// activity is on screen - that lifecycle scoping is what dropped whole

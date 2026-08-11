@@ -125,6 +125,13 @@ class QuickBuildSessionManager(
 	 * Overridable so tests can shrink or inflate the disk-space floor.
 	 */
 	private val scratch: QuickBuildScratch = QuickBuildScratch(paths.projectScratchRoot),
+	/**
+	 * Whether this device can serve a deployed asset payload - the runtime's asset overlay
+	 * needs the API 30+ `ResourcesLoader`. False routes asset-bearing edits to Gradle instead
+	 * of acking a reload the app cannot see; the app's Koin graph reads the device's SDK level.
+	 * Defaults to the capable path so this module's unit tests need no Android runtime.
+	 */
+	private val assetsLiveReloadable: Boolean = true,
 ) {
 	/** Builds the project watcher for a live session; overridden with a fake in tests. */
 	fun interface WatcherFactory {
@@ -251,6 +258,7 @@ class QuickBuildSessionManager(
 			watcherFactory = watcherFactory,
 			scope = scope,
 			onOrchestratorEvent = ::onOrchestratorEvent,
+			assetsLiveReloadable = assetsLiveReloadable,
 		)
 
 	/**

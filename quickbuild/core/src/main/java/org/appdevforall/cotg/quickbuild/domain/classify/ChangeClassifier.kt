@@ -20,10 +20,15 @@ import java.io.File
  *   the app module against a frozen dependency classpath, so a change under any other Gradle
  *   module routes to [InvalidationReason.NON_APP_MODULE_SOURCE_CHANGED]. Empty disables the
  *   boundary (single-module projects, pure-shape unit tests).
+ * @param assetsLiveReloadable whether this device can serve a deployed asset payload. The
+ *   runtime's asset overlay rides the API 30+ `ResourcesLoader`; on API 28/29 the payload is
+ *   extracted but nothing reads it. False therefore routes any changed set carrying an asset
+ *   to Gradle rather than acking a reload the app cannot see.
  */
 class ChangeClassifier(
 	private val annotationImpact: AnnotationImpact = AnnotationImpact.Inactive,
 	private val fastPathRoots: List<File> = emptyList(),
+	private val assetsLiveReloadable: Boolean = true,
 ) {
 	/**
 	 * Routes one coalesced changed-set.
@@ -101,6 +106,12 @@ class ChangeClassifier(
 
 		if (codeFiles.isNotEmpty() && annotationImpact.escalation(codeFiles.sorted()) != null) {
 			return BuildRoute.FullGradleBuild(InvalidationReason.ANNOTATION_PROCESSOR_INPUT_CHANGED)
+		}
+
+		// Changed assets ride in EVERY route's deploy payload, so a device that cannot serve
+		// them makes any asset-bearing set stale - not just an assets-only one.
+		if (hasAssets && !assetsLiveReloadable) {
+			return BuildRoute.FullGradleBuild(InvalidationReason.UNSUPPORTED_FILE_CHANGED)
 		}
 
 		return when {

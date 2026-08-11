@@ -81,7 +81,8 @@ enum class InvalidationReason {
 
 	/**
 	 * A watched file changed whose packaging semantics the live reload path does not implement
-	 * (e.g. a java-resource under src/).
+	 * (e.g. a java-resource under src/), or cannot deliver on this device - an asset below API
+	 * 30, where the runtime has no `ResourcesLoader` to serve the deployed payload from.
 	 */
 	UNSUPPORTED_FILE_CHANGED,
 

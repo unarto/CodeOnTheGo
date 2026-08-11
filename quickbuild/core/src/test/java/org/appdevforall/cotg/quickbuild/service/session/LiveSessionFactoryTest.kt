@@ -65,6 +65,7 @@ class LiveSessionFactoryTest {
 			watcherFactory = { _, _, _, _ -> error("not used by these seams") },
 			scope = CoroutineScope(StandardTestDispatcher()),
 			onOrchestratorEvent = {},
+			assetsLiveReloadable = true,
 		)
 
 	private fun proxyApp(
