@@ -23,6 +23,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
 import androidx.activity.OnBackPressedCallback
+import androidx.core.content.IntentCompat
 import androidx.core.graphics.Insets
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -44,10 +45,12 @@ import com.itsaky.androidide.idetooltips.TooltipTag.PROJECT_RECENT_TOP
 import com.itsaky.androidide.idetooltips.TooltipTag.SETUP_OVERVIEW
 import com.itsaky.androidide.localWebServer.ServerConfig
 import com.itsaky.androidide.localWebServer.WebServer
+import com.itsaky.androidide.models.DeepLinkRequest
+import com.itsaky.androidide.models.PendingFileRequest
 import com.itsaky.androidide.preferences.internal.GeneralPreferences
-import com.itsaky.androidide.projects.ProjectManagerImpl
 import com.itsaky.androidide.resources.R.string
 import com.itsaky.androidide.roomData.recentproject.RecentProject
+import com.itsaky.androidide.roomData.recentproject.RecentProjectDao
 import com.itsaky.androidide.shortcuts.IdeShortcutActions
 import com.itsaky.androidide.shortcuts.ShortcutContext
 import com.itsaky.androidide.shortcuts.ShortcutExecutionContext
@@ -60,11 +63,11 @@ import com.itsaky.androidide.utils.MainScreenActions
 import com.itsaky.androidide.utils.UrlManager
 import com.itsaky.androidide.utils.applyBottomWindowInsetsPadding
 import com.itsaky.androidide.utils.findValidProjects
+import com.itsaky.androidide.utils.flashError
 import com.itsaky.androidide.utils.flashInfo
-import com.itsaky.androidide.utils.getCreatedTime
-import com.itsaky.androidide.utils.getLastModifiedTime
 import com.itsaky.androidide.utils.hasVisibleDialog
-import com.itsaky.androidide.utils.readProjectLanguage
+import com.itsaky.androidide.utils.recordProjectOpenedBookkeeping
+import com.itsaky.androidide.utils.resolveDeepLinkProject
 import com.itsaky.androidide.viewmodel.MainViewModel
 import com.itsaky.androidide.viewmodel.MainViewModel.Companion.SCREEN_CLONE_REPO
 import com.itsaky.androidide.viewmodel.MainViewModel.Companion.SCREEN_DELETE_PROJECTS
@@ -89,6 +92,7 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 	@Suppress("ktlint:standard:backing-property-naming")
 	private var _binding: ActivityMainBinding? = null
 	private val analyticsManager: IAnalyticsManager by inject()
+	private val recentProjectDao: RecentProjectDao by inject()
 	private var feedbackButtonManager: FeedbackButtonManager? = null
 	private var webServer: WebServer? = null
 	private val shortcutManager by lazy { ShortcutManager(applicationContext) }
@@ -128,7 +132,14 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 		startWebServer()
 
 		if (savedInstanceState == null) {
-			openLastProject()
+			val deepLinkRequest =
+				IntentCompat.getParcelableExtra(intent, DeepLinkRequest.EXTRA_KEY, DeepLinkRequest::class.java)
+			if (deepLinkRequest != null) {
+				intent.removeExtra(DeepLinkRequest.EXTRA_KEY) // don't reapply on a later config-change recreate
+				handleDeepLinkRequest(deepLinkRequest)
+			} else {
+				openLastProject()
+			}
 		}
 
 		if (FeatureFlags.isExperimentsEnabled) {
@@ -419,25 +430,9 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 		root: File,
 		project: RecentProject? = null,
 		hasTemplateIssues: Boolean = false,
+		pendingFileRequest: PendingFileRequest? = null,
 	) {
-		ProjectManagerImpl.getInstance().projectPath = root.absolutePath
-		GeneralPreferences.lastOpenedProject = root.absolutePath
-
-		lifecycleScope.launch(Dispatchers.IO) {
-			val location = root.absolutePath
-			val recentProject =
-				project ?: RecentProject(
-					name = root.name,
-					location = location,
-					createdAt = getCreatedTime(location).toString(),
-					lastModified = getLastModifiedTime(location).toString(),
-					language = readProjectLanguage(root),
-				)
-			viewModel.saveProjectToRecents(recentProject)
-		}
-
-		// Track project open in Firebase Analytics
-		analyticsManager.trackProjectOpened(root.absolutePath)
+		recordProjectOpenedBookkeeping(recentProjectDao, root, project, analyticsManager)
 
 		if (isFinishing) {
 			return
@@ -449,6 +444,7 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 				if (hasTemplateIssues) {
 					putExtra("HAS_TEMPLATE_ISSUES", true)
 				}
+				pendingFileRequest?.let { putExtra(PendingFileRequest.EXTRA_KEY, it) }
 				addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 			}
 
@@ -479,6 +475,25 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 
 	override fun onNewIntent(intent: Intent) {
 		super.onNewIntent(intent)
+		setIntent(intent)
+		IntentCompat
+			.getParcelableExtra(intent, DeepLinkRequest.EXTRA_KEY, DeepLinkRequest::class.java)
+			?.let { handleDeepLinkRequest(it) }
+	}
+
+	/**
+	 * Resolves [request]'s project name to an on-disk project directory and opens it -- called when
+	 * [DeepLinkActivity] has already determined no project is currently loaded. A deep-link-triggered
+	 * open bypasses [GeneralPreferences.confirmProjectOpen]: tapping the link is itself an explicit
+	 * request for this specific project, so re-confirming it would be redundant friction.
+	 */
+	private fun handleDeepLinkRequest(request: DeepLinkRequest) {
+		lifecycleScope.launch(Dispatchers.IO) {
+			val projectDir = resolveDeepLinkProject(Environment.PROJECTS_DIR, request.projectName) ?: return@launch
+			withContext(Dispatchers.Main) {
+				openProject(projectDir, pendingFileRequest = request.fileRequest)
+			}
+		}
 	}
 
 	override fun onDestroy() {

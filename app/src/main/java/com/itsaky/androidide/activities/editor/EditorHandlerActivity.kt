@@ -29,7 +29,10 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams
 import android.widget.TextView
+import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.collection.MutableIntObjectMap
+import androidx.core.content.IntentCompat
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.doOnNextLayout
@@ -48,6 +51,7 @@ import com.itsaky.androidide.actions.ActionsRegistry.Companion.getInstance
 import com.itsaky.androidide.actions.build.QuickRunAction
 import com.itsaky.androidide.actions.internal.DefaultActionsRegistry
 import com.itsaky.androidide.activities.PluginManagerActivity
+import com.itsaky.androidide.analytics.IAnalyticsManager
 import com.itsaky.androidide.api.ActionContextProvider
 import com.itsaky.androidide.app.BaseApplication
 import com.itsaky.androidide.app.EditorEvents
@@ -55,6 +59,7 @@ import com.itsaky.androidide.app.EditorProviderImpl
 import com.itsaky.androidide.app.IDEApplication
 import com.itsaky.androidide.databinding.FileActionPopupWindowBinding
 import com.itsaky.androidide.databinding.FileActionPopupWindowItemBinding
+import com.itsaky.androidide.deeplink.PendingDeepLinkOpen
 import com.itsaky.androidide.editor.language.treesitter.JavaLanguage
 import com.itsaky.androidide.editor.language.treesitter.JsonLanguage
 import com.itsaky.androidide.editor.language.treesitter.KotlinLanguage
@@ -71,9 +76,13 @@ import com.itsaky.androidide.fragments.sidebar.EditorSidebarFragment
 import com.itsaky.androidide.idetooltips.TooltipManager
 import com.itsaky.androidide.idetooltips.TooltipTag
 import com.itsaky.androidide.interfaces.IEditorHandler
+import com.itsaky.androidide.models.DeepLinkOpenRequest
+import com.itsaky.androidide.models.DeepLinkRequest
 import com.itsaky.androidide.models.FileExtension
 import com.itsaky.androidide.models.OpenedFile
 import com.itsaky.androidide.models.OpenedFilesCache
+import com.itsaky.androidide.models.PendingFileRequest
+import com.itsaky.androidide.models.Position
 import com.itsaky.androidide.models.Range
 import com.itsaky.androidide.models.SaveResult
 import com.itsaky.androidide.plugins.manager.build.PluginBuildActionManager
@@ -83,24 +92,33 @@ import com.itsaky.androidide.plugins.manager.ui.PluginEditorTabManager
 import com.itsaky.androidide.plugins.manager.ui.PluginToolbarHost
 import com.itsaky.androidide.plugins.manager.ui.PluginUiActionManager
 import com.itsaky.androidide.preferences.internal.EditorPreferences
+import com.itsaky.androidide.projects.IProjectManager
 import com.itsaky.androidide.projects.ProjectManagerImpl
 import com.itsaky.androidide.projects.builder.BuildResult
+import com.itsaky.androidide.roomData.recentproject.RecentProjectDao
 import com.itsaky.androidide.shortcuts.IdeShortcutActions
 import com.itsaky.androidide.shortcuts.ShortcutContext
 import com.itsaky.androidide.shortcuts.ShortcutExecutionContext
 import com.itsaky.androidide.shortcuts.ShortcutManager
 import com.itsaky.androidide.tasks.executeAsync
+import com.itsaky.androidide.tooling.api.messages.result.TaskExecutionResult
+import com.itsaky.androidide.ui.ARCHIVE_EXTENSIONS
 import com.itsaky.androidide.ui.CodeEditorView
 import com.itsaky.androidide.utils.DialogUtils.newMaterialDialogBuilder
 import com.itsaky.androidide.utils.DialogUtils.showConfirmationDialog
 import com.itsaky.androidide.utils.EditorActivityActions
 import com.itsaky.androidide.utils.EditorSidebarActions
+import com.itsaky.androidide.utils.Environment
 import com.itsaky.androidide.utils.ImageUtils
 import com.itsaky.androidide.utils.IntentUtils.openImage
 import com.itsaky.androidide.utils.UniqueNameBuilder
+import com.itsaky.androidide.utils.flashError
 import com.itsaky.androidide.utils.flashSuccess
 import com.itsaky.androidide.utils.forEachViewRecursively
 import com.itsaky.androidide.utils.hasVisibleDialog
+import com.itsaky.androidide.utils.recordProjectOpenedBookkeeping
+import com.itsaky.androidide.utils.resolveDeepLinkProject
+import com.itsaky.androidide.utils.resolveWithinDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -109,6 +127,7 @@ import kotlinx.coroutines.withContext
 import org.adfa.constants.CONTENT_KEY
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
+import org.koin.android.ext.android.inject
 import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -156,6 +175,10 @@ open class EditorHandlerActivity :
 			}
 		}
 	private val shortcutManager by lazy { ShortcutManager(applicationContext) }
+
+	private val analyticsManager: IAnalyticsManager by inject()
+	private val recentProjectDao: RecentProjectDao by inject()
+	private val pendingDeepLinkOpen: PendingDeepLinkOpen by inject()
 
 	private var pluginEditorProvider: EditorProviderImpl? = null
 
@@ -328,6 +351,29 @@ open class EditorHandlerActivity :
 	override fun onDestroy() {
 		super.onDestroy()
 		ActionContextProvider.clearActivity(this)
+		// Not dismissing this would leak the dialog's window (WindowLeaked) past this activity's
+		// death -- e.g. a rotation while the confirm-close dialog is showing.
+		activeProjectCloseDialog?.dismiss()
+
+		// Drain any deep-link-triggered "close then reopen a different project" request recorded by
+		// confirmProjectCloseThenOpen's onClosed callback. This deliberately waits until onDestroy --
+		// which only runs once the framework has committed to tearing this singleTask instance down --
+		// rather than firing startActivity() synchronously right after finish(), because the two calls
+		// racing could otherwise have the new PROJECT_PATH redelivered to this dying instance via
+		// onNewIntent (which never reads it) instead of a genuinely new instance's onCreate.
+		pendingDeepLinkOpen.value?.let { pending ->
+			pendingDeepLinkOpen.value = null
+			val root = File(pending.projectRoot)
+			val ctx = applicationContext
+			recordProjectOpenedBookkeeping(recentProjectDao, root, project = null, analyticsManager = analyticsManager)
+			ctx.startActivity(
+				Intent(ctx, EditorActivityKt::class.java).apply {
+					putExtra("PROJECT_PATH", pending.projectRoot)
+					pending.fileRequest?.let { putExtra(PendingFileRequest.EXTRA_KEY, it) }
+					addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+				},
+			)
+		}
 	}
 
 	override fun onResume() {
@@ -711,8 +757,22 @@ open class EditorHandlerActivity :
 						editor.setSelection(0, 0)
 						return@postInLifecycle
 					}
-					editor.validateRange(selection)
-					editor.setSelection(selection)
+					// EditorFeatures.validateRange mutates Position in place. For a file that was
+					// just opened (new CodeEditorView), that same `selection` instance was also handed
+					// to the view's constructor, whose own async content-load pipeline calls
+					// validateRange/setSelection on it again once the file finishes reading. If this
+					// call runs first -- while the document is still the freshly-constructed empty
+					// one line -- it clamps the shared Position down to (0,0) *before* the real
+					// content loads, permanently corrupting the value the constructor's own pipeline
+					// later relies on. Validate/apply a defensive copy here instead, so this call can
+					// never corrupt the shared instance regardless of which side runs first.
+					val safeSelection =
+						Range(
+							Position(selection.start.line, selection.start.column),
+							Position(selection.end.line, selection.end.column),
+						)
+					editor.validateRange(safeSelection)
+					editor.setSelection(safeSelection)
 				}
 			}
 		}
@@ -879,8 +939,18 @@ open class EditorHandlerActivity :
 		runAfter: (() -> Unit)?,
 	) {
 		lifecycleScope.launch(Dispatchers.IO) {
-			withContext(NonCancellable) {
-				saveAll(notify, requestSync, processResources, progressConsumer)
+			try {
+				withContext(NonCancellable) {
+					saveAll(notify, requestSync, processResources, progressConsumer)
+				}
+			} catch (e: CancellationException) {
+				throw e
+			} catch (e: Exception) {
+				// A write failure here (e.g. CodeEditorView.save()'s IOException) must not skip
+				// runAfter below -- callers rely on it always running to know the save attempt is
+				// over, successful or not (e.g. confirmProjectClose's confirmCloseInProgress guard,
+				// which would otherwise stay stuck true and permanently block closing this activity).
+				log.error("saveAll failed", e)
 			}
 			withContext(Dispatchers.Main) {
 				runAfter?.invoke()
@@ -1009,6 +1079,16 @@ open class EditorHandlerActivity :
 	private fun hasUnsavedFiles() =
 		editorViewModel.getOpenedFiles().any { file ->
 			getEditorForFile(file)?.isModified == true
+		}
+
+	/**
+	 * Like [hasUnsavedFiles], but excludes files [CodeEditorView.save] never actually writes (an
+	 * [ARCHIVE_EXTENSIONS] extension, opened read-only) -- those can never leave the "modified"
+	 * state through a save, so counting them as a save failure would block "Save and close" forever.
+	 */
+	private fun hasFilesThatFailedToSave() =
+		editorViewModel.getOpenedFiles().any { file ->
+			getEditorForFile(file)?.isModified == true && file.extension.lowercase() !in ARCHIVE_EXTENSIONS
 		}
 
 	private suspend inline fun <T : Any?> performFileSave(crossinline action: suspend () -> T): T {
@@ -1731,7 +1811,10 @@ open class EditorHandlerActivity :
 		confirmProjectClose()
 	}
 
-	private fun performCloseAllFiles(manualFinish: Boolean) {
+	private fun performCloseAllFiles(
+		manualFinish: Boolean,
+		onClosed: (() -> Unit)? = null,
+	) {
 		val pluginManager = IDEApplication.getPluginManager()
 		val fileCount = editorViewModel.getOpenedFileCount()
 		for (i in 0 until fileCount) {
@@ -1756,16 +1839,38 @@ open class EditorHandlerActivity :
 
 		if (manualFinish) {
 			finish()
+			onClosed?.invoke()
 		}
 	}
 
-	private fun confirmProjectClose() {
+	// Tracked so onDestroy() can dismiss it (avoiding a leaked window) and so a confirm-close flow
+	// already in progress -- dialog showing, or its "Save and close" still writing files -- can
+	// reject a second, overlapping confirmProjectClose call rather than either stacking a second
+	// dialog or silently swapping out the one the user is already looking at. The two flows this
+	// guards between are the plain manual close (back button, sidebar action, onClosed == null) and
+	// the deep-link close-then-reopen (onClosed sets pendingDeepLinkOpen) -- letting one hijack the
+	// other's dialog would mean a user tapping "Close without saving" on what looks like an ordinary
+	// close ends up with an unrelated deep-linked project opened instead, or vice versa.
+	private var activeProjectCloseDialog: AlertDialog? = null
+	private var confirmCloseInProgress = false
+
+	private fun confirmProjectClose(onClosed: (() -> Unit)? = null) {
 		val content = contentOrNull ?: return
+		if (confirmCloseInProgress) {
+			flashError(string.msg_project_close_in_progress)
+			return
+		}
+		confirmCloseInProgress = true
+
 		val builder = newMaterialDialogBuilder(this)
 		builder.setTitle(string.title_confirm_project_close)
 		builder.setMessage(string.msg_confirm_project_close)
+		builder.setOnCancelListener { confirmCloseInProgress = false }
 
-		builder.setNegativeButton(string.cancel_project_text, null)
+		builder.setNegativeButton(string.cancel_project_text) { dialog, _ ->
+			dialog.dismiss()
+			confirmCloseInProgress = false
+		}
 
 		// OPTION 1: Close without saving
 		builder.setNeutralButton(string.close_without_saving) { dialog, _ ->
@@ -1775,7 +1880,8 @@ open class EditorHandlerActivity :
 				(content.editorContainer.getChildAt(i) as? CodeEditorView)?.editor?.markUnmodified()
 			}
 
-			performCloseAllFiles(manualFinish = true)
+			// Activity is finishing either way; no need to reset confirmCloseInProgress.
+			performCloseAllFiles(manualFinish = true, onClosed = onClosed)
 		}
 
 		// OPTION 2: Save and close
@@ -1784,8 +1890,16 @@ open class EditorHandlerActivity :
 
 			saveAllAsync(notify = false) {
 				runOnUiThread {
+					confirmCloseInProgress = false
 					if (contentOrNull == null) return@runOnUiThread
-					performCloseAllFiles(manualFinish = true)
+					// saveAll()'s return value is gradleSaved (whether a build file changed), not
+					// "everything saved successfully" -- check actual editor state instead, so a
+					// failed write (disk full, permission) doesn't silently discard unsaved changes.
+					if (hasFilesThatFailedToSave()) {
+						flashError(string.save_failed)
+						return@runOnUiThread
+					}
+					performCloseAllFiles(manualFinish = true, onClosed = onClosed)
 				}
 				recentProjectsViewModel.updateProjectModifiedDate(
 					editorViewModel.getProjectName(),
@@ -1793,6 +1907,108 @@ open class EditorHandlerActivity :
 			}
 		}
 
-		builder.show()
+		activeProjectCloseDialog = builder.show()
+	}
+
+	/**
+	 * Entry point used only by the deep-link [onNewIntent] routing below: shows the same,
+	 * unmodified confirm-close dialog as [doConfirmProjectClose], but [onClosed] runs once the user
+	 * actually confirms a close (save-or-discard) -- never on Cancel, which leaves the current
+	 * project open exactly as it was.
+	 */
+	private fun confirmProjectCloseThenOpen(onClosed: () -> Unit) {
+		confirmProjectClose(onClosed)
+	}
+
+	override fun onNewIntent(intent: Intent) {
+		super.onNewIntent(intent)
+		setIntent(intent)
+
+		val request =
+			IntentCompat.getParcelableExtra(intent, DeepLinkRequest.EXTRA_KEY, DeepLinkRequest::class.java)
+				?: return
+
+		lifecycleScope.launch(Dispatchers.IO) {
+			val projectDir = resolveDeepLinkProject(Environment.PROJECTS_DIR, request.projectName) ?: return@launch
+			withContext(Dispatchers.Main) {
+				// projectDirPath is set as soon as a project starts opening -- unlike workspace, which
+				// stays null for the whole duration of a Gradle sync -- so this correctly matches the
+				// "already in this project" case even mid-sync, instead of falling through to the
+				// disruptive close-and-reopen confirmation below for a no-op.
+				if (projectDir.absolutePath == IProjectManager.getInstance().projectDirPath) {
+					// Requirement #2: same project already open -- no-op project-wise, just navigate.
+					request.fileRequest?.let { applyDeepLinkFileRequest(it) }
+					return@withContext
+				}
+
+				// Requirement #3: a different project is open. Reuse the existing, unmodified
+				// confirm-close dialog; only record the pending open if the user actually confirms --
+				// see onDestroy() for why the reopen itself waits until this instance is torn down.
+				confirmProjectCloseThenOpen {
+					pendingDeepLinkOpen.value = DeepLinkOpenRequest(projectDir.absolutePath, request.fileRequest)
+				}
+			}
+		}
+	}
+
+	override fun postProjectInit(
+		isSuccessful: Boolean,
+		failure: TaskExecutionResult.Failure?,
+	) {
+		super.postProjectInit(isSuccessful, failure)
+
+		// Covers requirement #1 (cold open + file) and the tail of requirement #3 (a fresh
+		// EditorActivityKt instance always runs the normal init pipeline, whether started by
+		// MainActivity.openProject or by this activity's own onDestroy() hand-off).
+		val request =
+			IntentCompat.getParcelableExtra(intent, PendingFileRequest.EXTRA_KEY, PendingFileRequest::class.java)
+				?: return
+		// Drain the extra regardless of outcome, not just on success -- otherwise a failed sync
+		// leaves it armed, and it fires later on the next unrelated *successful* sync/variant switch,
+		// silently yanking the editor back to this stale request instead of never reapplying.
+		intent.removeExtra(PendingFileRequest.EXTRA_KEY)
+		if (!isSuccessful) return
+		applyDeepLinkFileRequest(request)
+	}
+
+	/**
+	 * Applies a deep-link file/line/column request to the *currently open* project. [request]'s
+	 * file path is attacker-controllable URL input, so it's resolved through
+	 * [resolveWithinDirectory] rather than a bare [File] constructor -- see that function's docs for
+	 * why a lexical `..` check alone isn't enough.
+	 */
+	private fun applyDeepLinkFileRequest(request: PendingFileRequest) {
+		val projectDir = File(IProjectManager.getInstance().projectDirPath)
+		val file = resolveWithinDirectory(projectDir, request.filePath)
+		if (file == null || !file.isFile) {
+			flashError(getString(string.msg_deeplink_file_not_found, request.filePath))
+			return
+		}
+
+		// URL line/column are 1-based; internal Position is 0-based.
+		val line = zeroBasedOrFlashError(request.lineRaw, string.msg_deeplink_invalid_line)
+		val column = zeroBasedOrFlashError(request.columnRaw, string.msg_deeplink_invalid_column)
+
+		val pos = Position(line, column)
+		openFileAndSelect(file, Range(pos, pos))
+	}
+
+	/**
+	 * Converts a 1-based deep-link line/column value to 0-based. A `null` [raw] (segment absent from
+	 * the URL) silently defaults to 0; a present-but-invalid [raw] (fails [String.toIntOrNull] or
+	 * non-positive) also defaults to 0 but reports [invalidMsgRes] to the user -- see
+	 * [PendingFileRequest]'s docs for why those two cases are distinguished upstream.
+	 */
+	private fun zeroBasedOrFlashError(
+		raw: String?,
+		@StringRes invalidMsgRes: Int,
+	): Int {
+		raw ?: return 0
+		val parsed = raw.toIntOrNull()
+		if (parsed == null || parsed <= 0) {
+			flashError(getString(invalidMsgRes, raw))
+			return 0
+		}
+		return parsed - 1
 	}
 }

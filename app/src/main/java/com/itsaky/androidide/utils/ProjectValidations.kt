@@ -11,12 +11,41 @@ internal fun File.isProjectCandidateDir(): Boolean = isDirectory && canRead() &&
 internal fun findValidProjects(projectsRoot: File): List<File> {
 	if (!projectsRoot.isProjectCandidateDir()) return emptyList()
 
-	val subdirs = projectsRoot.listFiles()
-		?.filter { it.isProjectCandidateDir() }
-		.orEmpty()
+	val subdirs =
+		projectsRoot
+			.listFiles()
+			?.filter { it.isProjectCandidateDir() }
+			.orEmpty()
 	if (subdirs.isEmpty()) return emptyList()
 
 	return subdirs.filter { dir -> isValidProjectDirectory(dir) }
+}
+
+/**
+ * Resolves [name] directly to `[projectsRoot]/[name]` and validates just that one directory --
+ * the O(1) counterpart to [findValidProjects] for callers (e.g. deep links) that already know the
+ * exact project name and don't need every project under [projectsRoot] scanned to find it.
+ *
+ * [name] is attacker-controllable (a deep-link URL segment), so it's resolved through
+ * [resolveWithinDirectory] rather than a bare `File(projectsRoot, name)` -- [findValidProjects]
+ * only ever matches against names of directories it already enumerated under [projectsRoot], so it
+ * can't be pointed outside it, but a direct `File(root, name)` join can (e.g. `name = "../../etc"`).
+ */
+internal fun findValidProjectByName(
+	projectsRoot: File,
+	name: String,
+): File? {
+	// A project name is always a single path segment. resolveWithinDirectory's lexical check only
+	// rejects ".."/a leading separator, so without this, name = "." would resolve to projectsRoot
+	// itself (opening the whole projects directory as "a project" if it happens to satisfy
+	// isValidProjectDirectory), and an embedded separator like "foo/bar" would resolve two levels
+	// deep instead of naming a direct child.
+	if (name.isEmpty() || name == "." || name.contains("/") || name.contains("\\")) {
+		return null
+	}
+	if (!projectsRoot.isProjectCandidateDir()) return null
+	val candidate = resolveWithinDirectory(projectsRoot, name) ?: return null
+	return candidate.takeIf { it.isProjectCandidateDir() && isValidProjectDirectory(it) }
 }
 
 /** Determines if the directory contains a valid Android project structure. */
